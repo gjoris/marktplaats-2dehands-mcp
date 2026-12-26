@@ -21,7 +21,7 @@ server covers both via a `site` parameter.
 | `search_listings` | Keyword + filter search (price, distance, condition, category, seller type, …). |
 | `get_listing_details` | Full title, description, images, stats, location for one listing. |
 | `get_seller_info` | Ratings and verification status for a seller. |
-| `list_categories` | Available main categories and common subcategories (shared between both sites). |
+| `list_categories` | Main categories, or with `category=` the full live list of its subcategories (shared IDs on both sites). |
 | `get_category_filters` | Per-category attribute filters (RAM, brand, frame size, …). |
 | `save_search` | Persist a query as a named saved search. |
 | `list_saved_searches` | Show all saved searches with last-checked timestamp. |
@@ -85,6 +85,8 @@ then in your MCP config:
 ```text
 search_listings(site="2dehands", query="trek emonda", price_to=2000, zip_code="2000", distance_km=30)
 search_listings(site="marktplaats", subcategory="laptops", condition="as_good_as_new")
+list_categories(site="2dehands", category="computers en software")
+search_listings(site="2dehands", subcategory="processors", zip_code="1982")  # or subcategory="343"
 get_listing_details(listing_id="m2404274827", site="marktplaats")
 
 # Monitor for new bikes:
@@ -94,6 +96,10 @@ save_search(name="trek-bike-antwerp", params={
 })
 check_saved_search(name="trek-bike-antwerp")
 ```
+
+The category tree (36 main categories, ~2000 subcategories) is fetched live and cached for a week at
+`~/.cache/marktplaats-2dehands-mcp/` (override with `MARKTPLAATS_2DEHANDS_CACHE_DIR`). Subcategory names
+that exist under more than one main category get it appended, e.g. `"scanners (computers en software)"`.
 
 Saved-search state lives at `~/.local/share/marktplaats-2dehands-mcp/saved_searches.json`
 (override with `MARKTPLAATS_2DEHANDS_STATE_DIR`).
