@@ -70,6 +70,11 @@ class TestBuildSearchParams:
         p = api.build_search_params(**_kwargs(subcategory="laptops"))
         assert "l2CategoryId" not in p
 
+    def test_subcategory_by_numeric_id(self):
+        p = api.build_search_params(**_kwargs(subcategory="339"))
+        assert p["l2CategoryIds"] == "339"
+        assert p["l1CategoryId"] == "322"
+
     def test_unknown_subcategory_raises(self):
         with pytest.raises(SearchError, match="Unknown subcategory"):
             api.build_search_params(**_kwargs(subcategory="phantom"))

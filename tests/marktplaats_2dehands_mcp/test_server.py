@@ -262,8 +262,19 @@ class TestListCategories:
     def test_returns_categories(self):
         result = server.list_categories()
         assert len(result["main_categories"]) >= 30
-        assert len(result["subcategories"]) >= 10
+        assert "subcategories" not in result
         assert all("id" in c for c in result["main_categories"])
+
+    def test_subcategories_of_one_category(self):
+        result = server.list_categories(category="Computers en Software")
+        names = [c["name"] for c in result["subcategories"]]
+        assert "Laptops" in names
+        assert all(c["parent_id"] == 322 for c in result["subcategories"])
+        assert result["category"] == {"name": "Computers En Software", "id": 322}
+
+    def test_unknown_category_error(self):
+        result = server.list_categories(category="phantom")
+        assert "error" in result
 
     def test_unknown_site_error(self):
         result = server.list_categories(site="ebay")
@@ -281,6 +292,8 @@ class TestGetCategoryFilters:
 
     def test_unknown_subcategory(self):
         result = server.get_category_filters(subcategory="phantom", site="marktplaats")
+        assert "error" in result
+        result = server.get_category_filters(subcategory="1", site="marktplaats")
         assert "error" in result
 
     def test_unknown_category(self):
