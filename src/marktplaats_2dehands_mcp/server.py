@@ -17,7 +17,7 @@ from .account import (
     list_native_saved_searches as _list_native_saved_searches,
 )
 from .api import REQUEST_HEADERS, REQUEST_TIMEOUT, SearchError, build_search_params, search
-from .category_fetcher import get_categories
+from .category_fetcher import get_categories, resolve_subcategory
 from .formatting import format_listing
 from .listing import fetch_listing_details
 from .sites import SITES, listing_url, seller_url
@@ -66,7 +66,8 @@ def search_listings(
         site: "marktplaats" (NL, default) or "2dehands" (BE).
         query: Search query text (required if no category specified).
         category: Main category name (e.g., "computers en software").
-        subcategory: Subcategory name (e.g., "laptops", "elektrische fietsen").
+        subcategory: Subcategory name or numeric id (e.g., "processors", "laptops",
+            "343"). See list_categories(category=...) for the names.
         zip_code: Postal code for distance filtering. NL: "1016LV". BE: "2000".
         distance_km: Maximum distance in km (default 1000). Requires zip_code.
         price_from / price_to: Price range in euros.
@@ -185,23 +186,42 @@ def get_seller_info(seller_id: int, site: str = "marktplaats") -> dict[str, Any]
 
 
 @mcp.tool()
-def list_categories(site: str = "marktplaats") -> dict[str, Any]:
-    """List the supported main categories and common subcategories.
+def list_categories(site: str = "marktplaats", category: str | None = None) -> dict[str, Any]:
+    """List the main categories, or the subcategories of one main category.
+
+    Args:
+        site: "marktplaats" (NL, default) or "2dehands" (BE).
+        category: Main category name. When given, returns its subcategories
+            (there are ~2000 in total, so they are listed per main category).
 
     Same IDs work on both marktplaats.nl and 2dehands.be.
     """
     if site not in SITES:
         return {"error": f"Unknown site: {site!r}. Use 'marktplaats' or '2dehands'."}
     cats = get_categories(site)
+    if category is None:
+        return {
+            "main_categories": [
+                {"name": name.title(), "id": id_} for name, id_ in sorted(cats["l1"].items())
+            ],
+            "note": (
+                "Use category names (not IDs) in search_listings. Call list_categories "
+                "with category=<name> to see its subcategories."
+            ),
+        }
+
+    cat = category.strip().lower()
+    if cat not in cats["l1"]:
+        return {"error": f"Unknown category: {category}"}
+    parent = cats["l1"][cat]
     return {
-        "main_categories": [
-            {"name": name.title(), "id": id_} for name, id_ in sorted(cats["l1"].items())
-        ],
+        "category": {"name": cat.title(), "id": parent},
         "subcategories": [
-            {"name": name.title(), "id": info["id"], "parent_id": info["parent"]}
+            {"name": name.title(), "id": info["id"], "parent_id": parent}
             for name, info in sorted(cats["l2"].items())
+            if info["parent"] == parent
         ],
-        "note": "Use category names (not IDs) in search_listings.",
+        "note": "Pass a subcategory name or its numeric id as `subcategory` in search_listings.",
     }
 
 
@@ -220,11 +240,11 @@ def get_category_filters(
     params: dict[str, Any] = {"limit": "1", "query": ""}
     cats = get_categories(site)
     if subcategory:
-        sub = subcategory.lower()
-        if sub not in cats["l2"]:
+        sub = resolve_subcategory(cats, subcategory)
+        if sub is None:
             return {"error": f"Unknown subcategory: {subcategory}"}
-        params["l2CategoryIds"] = str(cats["l2"][sub]["id"])
-        params["l1CategoryId"] = str(cats["l2"][sub]["parent"])
+        params["l2CategoryIds"] = str(sub["id"])
+        params["l1CategoryId"] = str(sub["parent"])
     else:
         # Both-None already returned above; subcategory is falsy here, so
         # category must be truthy.

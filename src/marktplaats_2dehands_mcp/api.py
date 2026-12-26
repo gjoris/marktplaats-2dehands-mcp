@@ -5,7 +5,7 @@ from typing import Any
 
 import requests
 
-from .category_fetcher import get_categories
+from .category_fetcher import get_categories, resolve_subcategory
 from .formatting import CONDITION_MAP, SortBy, SortOrder
 from .sites import search_url
 
@@ -57,11 +57,11 @@ def build_search_params(
     if subcategory or category:
         cats = get_categories(site)
         if subcategory:
-            sub = subcategory.lower()
-            if sub not in cats["l2"]:
+            sub = resolve_subcategory(cats, subcategory)
+            if sub is None:
                 raise SearchError(f"Unknown subcategory: {subcategory}")
-            params["l2CategoryIds"] = str(cats["l2"][sub]["id"])
-            params["l1CategoryId"] = str(cats["l2"][sub]["parent"])
+            params["l2CategoryIds"] = str(sub["id"])
+            params["l1CategoryId"] = str(sub["parent"])
         else:
             assert category is not None
             cat = category.lower()
