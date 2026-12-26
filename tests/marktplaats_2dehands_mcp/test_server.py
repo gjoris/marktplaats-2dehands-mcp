@@ -314,6 +314,9 @@ class TestGetCategoryFilters:
         )
         assert "Werkgeheugen" in result["filters"]
         assert result["filters"]["Werkgeheugen"][0]["id"] == 7
+        sent = mocked_responses.calls[0].request.url
+        assert "l2CategoryIds=339" in sent
+        assert "l2CategoryId=" not in sent
 
     def test_category_query(self, mocked_responses, search_response_factory):
         _add_search_response(

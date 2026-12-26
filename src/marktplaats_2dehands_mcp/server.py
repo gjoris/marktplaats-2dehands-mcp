@@ -223,7 +223,7 @@ def get_category_filters(
         sub = subcategory.lower()
         if sub not in cats["l2"]:
             return {"error": f"Unknown subcategory: {subcategory}"}
-        params["l2CategoryId"] = str(cats["l2"][sub]["id"])
+        params["l2CategoryIds"] = str(cats["l2"][sub]["id"])
         params["l1CategoryId"] = str(cats["l2"][sub]["parent"])
     else:
         # Both-None already returned above; subcategory is falsy here, so

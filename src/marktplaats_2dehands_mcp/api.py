@@ -60,7 +60,7 @@ def build_search_params(
             sub = subcategory.lower()
             if sub not in cats["l2"]:
                 raise SearchError(f"Unknown subcategory: {subcategory}")
-            params["l2CategoryId"] = str(cats["l2"][sub]["id"])
+            params["l2CategoryIds"] = str(cats["l2"][sub]["id"])
             params["l1CategoryId"] = str(cats["l2"][sub]["parent"])
         else:
             assert category is not None
