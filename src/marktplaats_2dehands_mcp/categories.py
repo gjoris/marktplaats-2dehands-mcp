@@ -43,19 +43,21 @@ L1_CATEGORIES: dict[str, int] = {
     "diversen": 428,
 }
 
+# Curated short aliases for common subcategories. The full L2 tree is fetched
+# live (see category_fetcher); these names are merged in as aliases and serve
+# as the offline fallback. IDs verified against the live tree on 2026-12-26.
 L2_CATEGORIES: dict[str, dict[str, int]] = {
     "laptops": {"id": 339, "parent": 322},
-    "desktops": {"id": 340, "parent": 322},
-    "tablets": {"id": 2097, "parent": 322},
-    "fietsen | dames": {"id": 446, "parent": 445},
-    "fietsen | heren": {"id": 447, "parent": 445},
-    "elektrische fietsen": {"id": 1901, "parent": 445},
-    "kinderfietsen": {"id": 449, "parent": 445},
-    "mobiele telefoons": {"id": 821, "parent": 820},
+    "desktops": {"id": 328, "parent": 322},
+    "android tablets": {"id": 2844, "parent": 322},
+    "fietsen | dames": {"id": 447, "parent": 445},
+    "fietsen | heren": {"id": 453, "parent": 445},
+    "elektrische fietsen": {"id": 451, "parent": 445},
+    "kinderfietsen": {"id": 1917, "parent": 445},
     "iphone": {"id": 1953, "parent": 820},
-    "samsung": {"id": 1954, "parent": 820},
-    "bmw": {"id": 92, "parent": 91},
-    "volkswagen": {"id": 127, "parent": 91},
-    "audi": {"id": 95, "parent": 91},
-    "mercedes-benz": {"id": 113, "parent": 91},
+    "samsung": {"id": 841, "parent": 820},
+    "bmw": {"id": 96, "parent": 91},
+    "volkswagen": {"id": 157, "parent": 91},
+    "audi": {"id": 93, "parent": 91},
+    "mercedes-benz": {"id": 130, "parent": 91},
 }

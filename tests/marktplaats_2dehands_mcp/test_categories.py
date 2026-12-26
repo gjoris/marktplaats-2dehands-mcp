@@ -26,4 +26,14 @@ def test_l2_parents_exist_in_l1():
 
 def test_known_subcategories_present():
     assert categories.L2_CATEGORIES["laptops"] == {"id": 339, "parent": 322}
-    assert categories.L2_CATEGORIES["elektrische fietsen"] == {"id": 1901, "parent": 445}
+    assert categories.L2_CATEGORIES["elektrische fietsen"] == {"id": 451, "parent": 445}
+
+
+def test_curated_ids_match_live_tree_2026_12():
+    """IDs verified against the live searchCategoryOptions tree (issue #18)."""
+    assert categories.L2_CATEGORIES["desktops"] == {"id": 328, "parent": 322}
+    assert categories.L2_CATEGORIES["samsung"] == {"id": 841, "parent": 820}
+    assert categories.L2_CATEGORIES["bmw"] == {"id": 96, "parent": 91}
+    assert categories.L2_CATEGORIES["volkswagen"] == {"id": 157, "parent": 91}
+    assert categories.L2_CATEGORIES["audi"] == {"id": 93, "parent": 91}
+    assert categories.L2_CATEGORIES["mercedes-benz"] == {"id": 130, "parent": 91}
