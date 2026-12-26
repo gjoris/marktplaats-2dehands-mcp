@@ -62,8 +62,13 @@ class TestBuildSearchParams:
 
     def test_known_subcategory_sets_both_levels(self):
         p = api.build_search_params(**_kwargs(subcategory="laptops"))
-        assert p["l2CategoryId"] == "339"
+        assert p["l2CategoryIds"] == "339"
         assert p["l1CategoryId"] == "322"
+
+    def test_subcategory_uses_plural_param_name(self):
+        # The API silently ignores the singular `l2CategoryId` (issue #14).
+        p = api.build_search_params(**_kwargs(subcategory="laptops"))
+        assert "l2CategoryId" not in p
 
     def test_unknown_subcategory_raises(self):
         with pytest.raises(SearchError, match="Unknown subcategory"):
@@ -75,7 +80,7 @@ class TestBuildSearchParams:
             **_kwargs(category="fietsen en brommers", subcategory="laptops")
         )
         assert p["l1CategoryId"] == "322"
-        assert p["l2CategoryId"] == "339"
+        assert p["l2CategoryIds"] == "339"
 
     def test_price_range_both_bounds(self):
         p = api.build_search_params(**_kwargs(price_from=10, price_to=100))
