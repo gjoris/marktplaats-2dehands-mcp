@@ -95,6 +95,25 @@ def test_list_categories_returns_known_entries(site: str):
 
 
 @pytest.mark.parametrize("site", ["marktplaats", "2dehands"])
+def test_list_categories_returns_live_subcategories(site: str):
+    result = list_categories(site=site, category="computers en software")
+    assert "error" not in result, result
+    names = {c["name"].lower() for c in result["subcategories"]}
+    assert "processors" in names
+    assert len(names) > 20, "expected the live L2 tree, not only curated aliases"
+
+
+@pytest.mark.parametrize("site", ["marktplaats", "2dehands"])
+def test_subcategory_actually_narrows_results(site: str):
+    """Guards against the API silently ignoring the L2 filter (issue #14)."""
+    parent = search_listings(site=site, category="computers en software", limit=1)
+    child = search_listings(site=site, subcategory="processors", limit=1)
+    assert "error" not in parent, parent
+    assert "error" not in child, child
+    assert 0 < child["total_count"] < parent["total_count"]
+
+
+@pytest.mark.parametrize("site", ["marktplaats", "2dehands"])
 def test_get_category_filters_for_laptops(site: str):
     result = get_category_filters(subcategory="laptops", site=site)
     assert "error" not in result, result
