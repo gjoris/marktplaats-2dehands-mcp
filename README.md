@@ -97,18 +97,15 @@ save_search(name="trek-bike-antwerp", params={
 check_saved_search(name="trek-bike-antwerp")
 ```
 
-The category tree (36 main categories, ~2000 subcategories) is fetched live and cached for a week at
-`~/.cache/marktplaats-2dehands-mcp/` (override with `MARKTPLAATS_2DEHANDS_CACHE_DIR`). Subcategory names
-that exist under more than one main category get it appended, e.g. `"scanners (computers en software)"`.
+The category tree (36 main categories, ~2000 subcategories per site) ships with the package as a snapshot,
+so category and subcategory lookups need no network call. `list_categories(category=...)` refreshes that one
+main category live (a single request) and caches it for a week at `~/.cache/marktplaats-2dehands-mcp/`
+(override with `MARKTPLAATS_2DEHANDS_CACHE_DIR`); those live entries take precedence over the snapshot.
+A subcategory name that exists under more than one main category is ambiguous: use the qualified form,
+e.g. `"scanners (computers en software)"`, or the numeric id.
 
 Saved-search state lives at `~/.local/share/marktplaats-2dehands-mcp/saved_searches.json`
 (override with `MARKTPLAATS_2DEHANDS_STATE_DIR`).
-
-The list of main categories is fetched from the live API on first use and
-cached for 7 days at `~/.cache/marktplaats-2dehands-mcp/categories-{site}.json`
-(override with `MARKTPLAATS_2DEHANDS_CACHE_DIR`). If the API call fails the
-server falls back to a curated built-in mapping, so category lookups keep
-working offline.
 
 ## Anti-bot
 
@@ -127,7 +124,8 @@ substantially more robust than scraping the rendered Dutch UI text.
 ## Tests
 
 - `tests/` — unit tests with mocked HTTP. Run with `pytest tests/`. CI gate: 100% line + branch coverage on the Python 3.10–3.13 matrix.
-- `e2e/` — end-to-end tests against the live marktplaats.nl and 2dehands.be backends. Run with `pytest e2e/ --no-cov`. The `e2e` GitHub Actions workflow runs them daily and on `workflow_dispatch`; failures open an issue but do not block PR merges. Includes a meta-test enforcing 100% functional coverage (every MCP tool exercised against every site).
+- `e2e/` — end-to-end tests against the live marktplaats.nl and 2dehands.be backends. Run with `pytest e2e/ --no-cov`. The `e2e` GitHub Actions workflow runs them daily and on `workflow_dispatch`; failures open an issue but do not block PR merges. Includes a meta-test enforcing 100% functional coverage (every MCP tool exercised against every site), and a drift check that compares the bundled category snapshot with the live site.
+- `scripts/update_category_snapshot.py` — regenerates the bundled category snapshots in `src/marktplaats_2dehands_mcp/data/`. Run it before every release (it crawls both sites, one request per second, ~2 minutes) and commit the result. Crawling at runtime is avoided on purpose: a burst of 37 requests per site trips the sites' bot protection (HTTP 403).
 
 ## Attribution
 
