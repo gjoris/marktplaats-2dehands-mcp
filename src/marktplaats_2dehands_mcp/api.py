@@ -5,7 +5,7 @@ from typing import Any
 
 import requests
 
-from .category_fetcher import get_categories, resolve_subcategory
+from .category_fetcher import UnknownSubcategoryError, get_main_categories, lookup_subcategory
 from .formatting import CONDITION_MAP, SortBy, SortOrder
 from .sites import search_url
 
@@ -54,20 +54,19 @@ def build_search_params(
         "sortOrder": SortOrder[sort_order.upper()].value if sort_order.upper() in SortOrder.__members__ else SortOrder.ASC.value,
     }
 
-    if subcategory or category:
-        cats = get_categories(site)
-        if subcategory:
-            sub = resolve_subcategory(cats, subcategory)
-            if sub is None:
-                raise SearchError(f"Unknown subcategory: {subcategory}")
-            params["l2CategoryIds"] = str(sub["id"])
-            params["l1CategoryId"] = str(sub["parent"])
-        else:
-            assert category is not None
-            cat = category.lower()
-            if cat not in cats["l1"]:
-                raise SearchError(f"Unknown category: {category}")
-            params["l1CategoryId"] = str(cats["l1"][cat])
+    if subcategory:
+        try:
+            sub = lookup_subcategory(site, subcategory)
+        except UnknownSubcategoryError as e:
+            raise SearchError(str(e)) from e
+        params["l2CategoryIds"] = str(sub["id"])
+        params["l1CategoryId"] = str(sub["parent"])
+    elif category:
+        cat = category.lower()
+        l1 = get_main_categories(site)
+        if cat not in l1:
+            raise SearchError(f"Unknown category: {category}")
+        params["l1CategoryId"] = str(l1[cat])
 
     if price_from is not None or price_to is not None:
         pf = str(price_from * 100) if price_from is not None else "null"

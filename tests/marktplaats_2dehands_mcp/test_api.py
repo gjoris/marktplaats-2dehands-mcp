@@ -75,6 +75,10 @@ class TestBuildSearchParams:
         assert p["l2CategoryIds"] == "339"
         assert p["l1CategoryId"] == "322"
 
+    def test_removed_legacy_subcategory_raises_with_hint(self):
+        with pytest.raises(SearchError, match="no longer"):
+            api.build_search_params(**_kwargs(subcategory="tablets"))
+
     def test_unknown_subcategory_raises(self):
         with pytest.raises(SearchError, match="Unknown subcategory"):
             api.build_search_params(**_kwargs(subcategory="phantom"))

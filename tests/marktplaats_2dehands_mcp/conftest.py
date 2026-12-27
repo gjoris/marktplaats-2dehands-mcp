@@ -12,26 +12,35 @@ import responses
 from marktplaats_2dehands_mcp import categories, category_fetcher
 
 
+# A small, deterministic stand-in for the bundled snapshot.
+TEST_SNAPSHOT: dict[str, Any] = {
+    "l1": dict(categories.L1_CATEGORIES),
+    "entries": [
+        {"full": "windows laptops", "short": "windows laptops", "id": 339, "parent": 322},
+        {"full": "desktop pc's", "short": "desktop pc's", "id": 328, "parent": 322},
+        {"full": "processors", "short": "processors", "id": 343, "parent": 322},
+        {"full": "scanners", "short": "scanners", "id": 3016, "parent": 322},
+        {"full": "scanners", "short": "scanners", "id": 2701, "parent": 820},
+        {"full": "fietsen | dames | damesfietsen", "short": "damesfietsen", "id": 447, "parent": 445},
+    ],
+    "generated": "2026-12-27",
+}
+
+
 @pytest.fixture(autouse=True)
-def _isolated_category_cache(
+def _isolated_categories(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep tests off the real category cache and out of HTTP for category lookups.
+    """Deterministic category data: a temp cache dir, the test snapshot, and
+    no category HTTP (every live refresh sees "API unavailable").
 
-    Tests that exercise the fetcher directly pass an explicit `cache_dir` so
-    they bypass this stub.
+    test_category_fetcher restores the real network layer and mocks HTTP
+    with `responses` instead.
     """
     cache_dir = tmp_path_factory.mktemp("category_cache")
     monkeypatch.setattr(category_fetcher, "DEFAULT_CACHE_DIR", cache_dir)
-
-    def _stub(site: str, **_kwargs: Any) -> dict[str, Any]:
-        return {
-            "l1": dict(categories.L1_CATEGORIES),
-            "l2": {n: dict(i) for n, i in categories.L2_CATEGORIES.items()},
-        }
-
-    monkeypatch.setattr("marktplaats_2dehands_mcp.api.get_categories", _stub)
-    monkeypatch.setattr("marktplaats_2dehands_mcp.server.get_categories", _stub)
+    monkeypatch.setattr(category_fetcher, "_load_snapshot", lambda site: TEST_SNAPSHOT)
+    monkeypatch.setattr(category_fetcher, "_get_options", lambda *a, **kw: None)
 
 
 @pytest.fixture

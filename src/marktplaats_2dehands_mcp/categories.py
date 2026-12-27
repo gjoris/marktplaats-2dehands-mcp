@@ -61,3 +61,9 @@ L2_CATEGORIES: dict[str, dict[str, int]] = {
     "audi": {"id": 93, "parent": 91},
     "mercedes-benz": {"id": 130, "parent": 91},
 }
+
+# Curated names from earlier releases that have no single live equivalent.
+REMOVED_L2_NAMES: dict[str, str] = {
+    "tablets": "use 'android tablets', 'windows tablets' or 'apple ipads'.",
+    "mobiele telefoons": "use category 'telecommunicatie', or e.g. 'iphone' or 'samsung'.",
+}
