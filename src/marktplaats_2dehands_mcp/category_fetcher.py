@@ -147,7 +147,7 @@ def _read_snapshot_text(site: str) -> str | None:
         return (resources.files(__package__) / "data" / f"categories-{site}.json").read_text(
             encoding="utf-8"
         )
-    except (FileNotFoundError, OSError):
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -175,6 +175,17 @@ def snapshot_payload(site: str, l1: dict[str, int], entries: list[Entry], genera
     return {"site": site, "generated": generated, "l1": dict(sorted(l1.items())), "entries": rows}
 
 
+def snapshot_diff(old: list[Entry], new: list[Entry]) -> dict[str, int]:
+    """Counts the script reports before overwriting a snapshot."""
+    old_by_id = {e["id"]: e["full"] for e in old}
+    new_by_id = {e["id"]: e["full"] for e in new}
+    return {
+        "added": len(new_by_id.keys() - old_by_id.keys()),
+        "removed": len(old_by_id.keys() - new_by_id.keys()),
+        "renamed": sum(1 for i in old_by_id.keys() & new_by_id.keys() if old_by_id[i] != new_by_id[i]),
+    }
+
+
 # --- cache -------------------------------------------------------------------
 
 
@@ -187,16 +198,30 @@ def _parent_cache_path(site: str, parent: int, cache_dir: Path | None) -> Path:
     return _dir(cache_dir) / f"subcategories-v{CACHE_VERSION}-{site}-{parent}.json"
 
 
-def _read_parent_cache(path: Path) -> list[Entry] | None:
+def _read_parent_cache(path: Path, parent: int) -> list[Entry] | None:
     try:
         if time.time() - path.stat().st_mtime > CATEGORY_CACHE_TTL_SECONDS:
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError covers JSON and UTF-8 errors
         return None
-    if not isinstance(data, list) or not data or not all(_is_entry(e) for e in data):
+    if not isinstance(data, list) or not data:
+        return None
+    if not all(_is_entry(e) and e["parent"] == parent for e in data):
         return None
     return data
+
+
+# Live refreshes also kept in memory, so they count even when the cache
+# directory is not writable: {(site, parent): (fetched_at, entries)}.
+_LIVE: dict[tuple[str, int], tuple[float, list[Entry]]] = {}
+
+
+def _live_entries(site: str, parent: int, cache_dir: Path | None) -> list[Entry] | None:
+    hit = _LIVE.get((site, parent))
+    if hit is not None and time.time() - hit[0] <= CATEGORY_CACHE_TTL_SECONDS:
+        return hit[1]
+    return _read_parent_cache(_parent_cache_path(site, parent, cache_dir), parent)
 
 
 def _write_cache(path: Path, data: Any) -> None:
@@ -260,7 +285,7 @@ def fetch_main_categories(site: str) -> dict[str, int] | None:
 
 def fetch_subcategories(site: str, parent: int) -> list[Entry] | None:
     """Live children of one L1, or None on failure. Every live L1 has
-    children, so an empty or wholly unusable answer is a failure too."""
+    children, so an empty answer is a failure, and so is any malformed child."""
     options = _get_options(site, {"query": "", "limit": "1", "l1CategoryId": str(parent)})
     if options is None:
         return None
@@ -271,7 +296,9 @@ def fetch_subcategories(site: str, parent: int) -> list[Entry] | None:
         full_name = option.get("fullName")
         cat_id = option.get("id")
         if not isinstance(full_name, str) or not isinstance(cat_id, int):
-            continue
+            # A malformed child means we cannot trust this answer to be the
+            # whole branch; caching it would hide categories for a week.
+            return None
         short = option.get("name")
         entries.append(
             {
@@ -310,20 +337,35 @@ def get_main_categories(site: str) -> dict[str, int]:
     return dict(_base(site)["l1"])
 
 
+def _cached_parents(site: str, cache_dir: Path | None) -> set[int]:
+    prefix = f"subcategories-v{CACHE_VERSION}-{site}-"
+    parents = {parent for (cached_site, parent) in _LIVE if cached_site == site}
+    for path in _dir(cache_dir).glob(f"{prefix}*.json"):
+        suffix = path.name[len(prefix) : -len(".json")]
+        if suffix.isascii() and suffix.isdigit():
+            parents.add(int(suffix))
+    return parents
+
+
 def get_categories(site: str, *, cache_dir: Path | None = None) -> dict[str, Any]:
-    """Return `{"l1", "l2", "ambiguous"}`: snapshot plus live per-category caches."""
+    """Return `{"l1", "l2", "ids", "ambiguous", "entries"}`: the snapshot with
+    any fresh live per-category refreshes applied on top."""
     base = _base(site)
     entries = list(base["entries"])
-    pattern = f"subcategories-v{CACHE_VERSION}-{site}-*.json"
-    for path in sorted(_dir(cache_dir).glob(pattern)):
-        live = _read_parent_cache(path)
+    for parent in sorted(_cached_parents(site, cache_dir)):
+        live = _live_entries(site, parent, cache_dir)
         if live is None:
             continue
-        parent = live[0]["parent"]
-        entries = [e for e in entries if e["parent"] != parent] + live
+        # Live rows replace that branch, and win by id too (a moved category).
+        live_ids = {e["id"] for e in live}
+        entries = [e for e in entries if e["parent"] != parent and e["id"] not in live_ids] + live
     l1 = dict(base["l1"])
     l2, ambiguous = _build_l2(entries, {v: k for k, v in l1.items()})
-    return {"l1": l1, "l2": l2, "ambiguous": ambiguous}
+    ids = {e["id"]: {"id": e["id"], "parent": e["parent"]} for e in entries}
+    return {"l1": l1, "l2": l2, "ids": ids, "ambiguous": ambiguous, "entries": entries}
+
+
+MAX_ID_DIGITS = 12
 
 
 def resolve_subcategory(cats: dict[str, Any], value: str) -> dict[str, int] | None:
@@ -331,21 +373,14 @@ def resolve_subcategory(cats: dict[str, Any], value: str) -> dict[str, int] | No
     key = value.strip().lower()
     if key in cats["l2"]:
         return cats["l2"][key]
-    if key.isascii() and key.isdigit():
-        wanted = int(key)
-        for info in cats["l2"].values():
-            if info["id"] == wanted:
-                return info
+    if key.isdecimal() and len(key) <= MAX_ID_DIGITS:
+        return cats["ids"].get(int(key))
     return None
 
 
 def lookup_subcategory(site: str, value: str, *, cache_dir: Path | None = None) -> dict[str, int]:
     """Resolve a subcategory name or id without any network call."""
     key = value.strip().lower()
-    if key in REMOVED_L2_NAMES:
-        raise UnknownSubcategoryError(
-            f"Subcategory {value!r} no longer exists; {REMOVED_L2_NAMES[key]}"
-        )
     tree = get_categories(site, cache_dir=cache_dir)
     options = tree["ambiguous"].get(key)
     if options:
@@ -355,11 +390,15 @@ def lookup_subcategory(site: str, value: str, *, cache_dir: Path | None = None) 
             + ", or the numeric id."
         )
     found = resolve_subcategory(tree, value)
-    if found is None:
+    if found is not None:
+        return found
+    if key in REMOVED_L2_NAMES:
         raise UnknownSubcategoryError(
-            f"Unknown subcategory: {value}. Use list_categories(category=...) to see the options."
+            f"Subcategory {value!r} no longer exists; {REMOVED_L2_NAMES[key]}"
         )
-    return found
+    raise UnknownSubcategoryError(
+        f"Unknown subcategory: {value}. Use list_categories(category=...) to see the options."
+    )
 
 
 def get_subcategories(
@@ -371,32 +410,33 @@ def get_subcategories(
 ) -> list[dict[str, Any]]:
     """One row per subcategory of `parent`: canonical name, id and aliases.
 
-    Refreshes this one main category live (cached for a week); falls back to
-    the snapshot, then to the curated aliases.
+    Refreshes this one main category live (one request, cached for a week);
+    the rows come from the same merged index that search uses, so every
+    listed name and alias resolves back to its row's id.
     """
-    path = _parent_cache_path(site, parent, cache_dir)
-    entries = _read_parent_cache(path)
-    if entries is None:
-        entries = fetch_subcategories(site, parent)
-        if entries is not None:
-            _write_cache(path, entries)
-    if entries is None:
-        entries = [e for e in _base(site)["entries"] if e["parent"] == parent]
+    if _live_entries(site, parent, cache_dir) is None:
+        fetched = fetch_subcategories(site, parent)
+        if fetched is not None:
+            _LIVE[(site, parent)] = (time.time(), fetched)
+            _write_cache(_parent_cache_path(site, parent, cache_dir), fetched)
 
-    by_id: dict[int, list[str]] = {}
-    for e in entries:
-        names = by_id.setdefault(e["id"], [e["full"]])
-        if parent_name:
-            names.append(_qualified(e["full"], parent_name))
-    for name, info in L2_CATEGORIES.items():
-        if info["parent"] == parent and info["id"] in by_id and name not in by_id[info["id"]]:
-            by_id[info["id"]].append(name)
+    tree = get_categories(site, cache_dir=cache_dir)
+    names_by_l1 = {v: k for k, v in tree["l1"].items()}
+    parent_name = names_by_l1.get(parent, parent_name or str(parent))
 
-    suffix = f" ({parent_name})" if parent_name else None
+    keys_by_id: dict[int, list[str]] = {}
+    for key, info in tree["l2"].items():
+        if info["parent"] == parent:
+            keys_by_id.setdefault(info["id"], []).append(key)
+
     rows = []
-    for cat_id, names in by_id.items():
-        plain = [n for n in names if not (suffix and n.endswith(suffix))]
-        canonical = max(plain or names, key=len)
-        aliases = sorted(n for n in set(names) if n != canonical)
-        rows.append({"name": canonical, "id": cat_id, "aliases": aliases})
+    for e in tree["entries"]:
+        if e["parent"] != parent:
+            continue
+        keys = keys_by_id.pop(e["id"], [])
+        qualified = _qualified(e["full"], parent_name)
+        # The bare name if it is unambiguous, else the qualified form; if even
+        # that is taken (same name twice under one parent), the id itself.
+        canonical = e["full"] if e["full"] in keys else qualified if qualified in keys else str(e["id"])
+        rows.append({"name": canonical, "id": e["id"], "aliases": sorted(k for k in keys if k != canonical)})
     return sorted(rows, key=lambda r: r["name"])

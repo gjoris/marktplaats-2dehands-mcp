@@ -270,13 +270,22 @@ class TestGetSubcategories:
         assert [r["id"] for r in rows] == [343, 10, 339]
         assert not category_fetcher._parent_cache_path("marktplaats", 322, cache_dir).exists()
 
-    def test_without_parent_name_no_qualified_aliases(self, cache_dir: Path, mocked_responses):
+    def test_ambiguous_names_are_listed_qualified(self, cache_dir: Path, mocked_responses):
         _add(mocked_responses, 2600, status=500)
         rows = category_fetcher.get_subcategories("marktplaats", 2600, cache_dir=cache_dir)
         assert rows == [
-            {"name": "auto-onderdelen | remmen", "id": 2601, "aliases": []},
-            {"name": "scanners", "id": 20, "aliases": []},
+            {
+                "name": "auto-onderdelen | remmen",
+                "id": 2601,
+                "aliases": ["auto-onderdelen | remmen (auto-onderdelen)", "remmen"],
+            },
+            {"name": "scanners (auto-onderdelen)", "id": 20, "aliases": []},
         ]
+
+    def test_unknown_parent_falls_back_to_given_name(self, cache_dir: Path, mocked_responses):
+        _add(mocked_responses, 77, json=_options(77, (1, "X", "X")))
+        rows = category_fetcher.get_subcategories("marktplaats", 77, parent_name="zz", cache_dir=cache_dir)
+        assert rows == [{"name": "x", "id": 1, "aliases": ["x (77)"]}]
 
 
 # --- remote parsing --------------------------------------------------------------
@@ -309,8 +318,6 @@ class TestFetch:
         payload = _options(322, (343, "Processors", "Processors"))
         payload["searchCategoryOptions"] += [
             {"fullName": "Elsewhere", "id": 5, "parentId": 2600},
-            {"fullName": None, "id": 6, "parentId": 322},
-            {"fullName": "Bad id", "id": "7", "parentId": 322},
             {"fullName": "No short", "id": 8, "parentId": 322},
             "not a dict",
         ]
@@ -392,3 +399,112 @@ class TestCachePlumbing:
         monkeypatch.setattr(Path, "mkdir", fail_mkdir)
         category_fetcher._write_cache(cache_dir / "x.json", [1])
         assert not cache_dir.exists()
+
+
+# --- review round on the snapshot design -------------------------------------
+
+
+class TestReviewFindings:
+    def test_partly_malformed_live_response_is_rejected(self, mocked_responses):
+        payload = _options(322, (343, "Processors", "Processors"))
+        payload["searchCategoryOptions"].append({"fullName": None, "id": 6, "parentId": 322})
+        _add(mocked_responses, 322, json=payload)
+        assert category_fetcher.fetch_subcategories("marktplaats", 322) is None
+
+    def test_live_row_wins_by_id_after_a_move(self, cache_dir: Path):
+        # Snapshot has 343 under 322; the live refresh of 2600 says it moved there.
+        _write_parent_cache(cache_dir, 2600, [{"full": "processors", "short": None, "id": 343, "parent": 2600}])
+        info = category_fetcher.lookup_subcategory("marktplaats", "343", cache_dir=cache_dir)
+        assert info == {"id": 343, "parent": 2600}
+
+    def test_listing_round_trips_through_search(self, cache_dir: Path, mocked_responses):
+        _add(mocked_responses, 322, status=500)
+        rows = category_fetcher.get_subcategories(
+            "marktplaats", 322, parent_name="computers en software", cache_dir=cache_dir
+        )
+        for row in rows:
+            for name in [row["name"], *row["aliases"]]:
+                found = category_fetcher.lookup_subcategory("marktplaats", name, cache_dir=cache_dir)
+                assert found["id"] == row["id"], name
+
+    def test_ambiguous_row_is_listed_under_its_qualified_name(self, cache_dir: Path, mocked_responses):
+        _add(mocked_responses, 322, status=500)
+        rows = category_fetcher.get_subcategories(
+            "marktplaats", 322, parent_name="computers en software", cache_dir=cache_dir
+        )
+        scanners = next(r for r in rows if r["id"] == 10)
+        assert scanners["name"] == "scanners (computers en software)"
+        assert "scanners" not in scanners["aliases"]
+
+    def test_alias_shadowed_by_live_name_is_not_advertised(self, cache_dir: Path):
+        _write_parent_cache(cache_dir, 322, [
+            {"full": "windows laptops", "short": None, "id": 339, "parent": 322},
+            {"full": "laptops", "short": None, "id": 999, "parent": 322},
+        ])
+        rows = category_fetcher.get_subcategories("marktplaats", 322, cache_dir=cache_dir)
+        windows = next(r for r in rows if r["id"] == 339)
+        assert "laptops" not in windows["aliases"]
+
+    def test_same_name_twice_under_one_parent_stays_reachable_by_id(self, cache_dir: Path):
+        _write_parent_cache(cache_dir, 322, [
+            {"full": "twins", "short": None, "id": 1, "parent": 322},
+            {"full": "twins", "short": None, "id": 2, "parent": 322},
+        ])
+        assert category_fetcher.lookup_subcategory("marktplaats", "2", cache_dir=cache_dir) == {"id": 2, "parent": 322}
+        rows = category_fetcher.get_subcategories("marktplaats", 322, cache_dir=cache_dir)
+        assert {"name": "2", "id": 2, "aliases": []} in rows
+
+    def test_stray_files_in_cache_dir_are_ignored(self, cache_dir: Path):
+        cache_dir.mkdir(parents=True)
+        (cache_dir / f"subcategories-v{category_fetcher.CACHE_VERSION}-marktplaats-abc.json").write_text("[]")
+        assert category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)["l2"]["processors"]
+
+    def test_live_refresh_works_with_unwritable_cache(self, cache_dir: Path, mocked_responses, monkeypatch):
+        _add(mocked_responses, 322, json=_options(322, (9, "GPU's", "GPU's")))
+        monkeypatch.setattr(category_fetcher, "_write_cache", lambda path, data: None)
+        category_fetcher.get_subcategories("marktplaats", 322, cache_dir=cache_dir)
+        assert category_fetcher.lookup_subcategory("marktplaats", "9", cache_dir=cache_dir) == {"id": 9, "parent": 322}
+
+    def test_cache_rows_must_match_the_parent_in_the_filename(self, cache_dir: Path):
+        _write_parent_cache(cache_dir, 322, [{"full": "remmen", "short": None, "id": 2601, "parent": 2600}])
+        tree = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
+        assert tree["l2"]["processors"] == {"id": 343, "parent": 322}  # cache ignored
+
+    def test_invalid_utf8_cache_is_a_miss(self, cache_dir: Path):
+        path = category_fetcher._parent_cache_path("marktplaats", 322, cache_dir)
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"\xff\xfe")
+        assert category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)["l2"]["processors"]
+
+    def test_invalid_utf8_snapshot_is_a_miss(self, monkeypatch):
+        _REAL_LOAD_SNAPSHOT.cache_clear()
+
+        def bad(site):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        monkeypatch.setattr(category_fetcher.resources, "files", lambda pkg: type("F", (), {"__truediv__": lambda s, o: s, "read_text": lambda s, encoding: bad(None)})())
+        assert category_fetcher._read_snapshot_text("marktplaats") is None
+        _REAL_LOAD_SNAPSHOT.cache_clear()
+
+    def test_live_name_named_like_a_removed_alias_resolves(self, cache_dir: Path):
+        _write_parent_cache(cache_dir, 322, [{"full": "tablets", "short": None, "id": 77, "parent": 322}])
+        assert category_fetcher.lookup_subcategory("marktplaats", "tablets", cache_dir=cache_dir) == {"id": 77, "parent": 322}
+
+    def test_unicode_decimal_id(self, cache_dir: Path):
+        assert category_fetcher.lookup_subcategory("marktplaats", "３４３", cache_dir=cache_dir)["id"] == 343
+
+    def test_huge_number_is_unknown_not_a_crash(self, cache_dir: Path):
+        with pytest.raises(category_fetcher.UnknownSubcategoryError):
+            category_fetcher.lookup_subcategory("marktplaats", "9" * 5000, cache_dir=cache_dir)
+
+
+class TestSnapshotDiff:
+    def test_counts_added_and_removed(self):
+        old = [{"full": "a", "short": None, "id": 1, "parent": 9}, {"full": "b", "short": None, "id": 2, "parent": 9}]
+        new = [{"full": "b", "short": None, "id": 2, "parent": 9}, {"full": "c", "short": None, "id": 3, "parent": 9}]
+        assert category_fetcher.snapshot_diff(old, new) == {"added": 1, "removed": 1, "renamed": 0}
+
+    def test_counts_renames(self):
+        old = [{"full": "a", "short": None, "id": 1, "parent": 9}]
+        new = [{"full": "z", "short": None, "id": 1, "parent": 9}]
+        assert category_fetcher.snapshot_diff(old, new) == {"added": 0, "removed": 0, "renamed": 1}

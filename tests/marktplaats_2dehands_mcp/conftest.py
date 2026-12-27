@@ -41,6 +41,7 @@ def _isolated_categories(
     monkeypatch.setattr(category_fetcher, "DEFAULT_CACHE_DIR", cache_dir)
     monkeypatch.setattr(category_fetcher, "_load_snapshot", lambda site: TEST_SNAPSHOT)
     monkeypatch.setattr(category_fetcher, "_get_options", lambda *a, **kw: None)
+    monkeypatch.setattr(category_fetcher, "_LIVE", {})
 
 
 @pytest.fixture
