@@ -114,6 +114,18 @@ def test_subcategory_actually_narrows_results(site: str):
 
 
 @pytest.mark.parametrize("site", ["marktplaats", "2dehands"])
+def test_bundled_snapshot_matches_live_tree(site: str):
+    """Drift check: one live request per site. When this fails, regenerate the
+    snapshot with scripts/update_category_snapshot.py and release."""
+    from marktplaats_2dehands_mcp import category_fetcher as cf
+
+    snapshot = cf._load_snapshot(site)
+    live = cf.fetch_subcategories(site, 322)
+    assert live is not None, "live subcategories unavailable"
+    assert {e["id"] for e in live} == {e["id"] for e in snapshot["entries"] if e["parent"] == 322}
+
+
+@pytest.mark.parametrize("site", ["marktplaats", "2dehands"])
 def test_get_category_filters_for_laptops(site: str):
     result = get_category_filters(subcategory="laptops", site=site)
     assert "error" not in result, result
