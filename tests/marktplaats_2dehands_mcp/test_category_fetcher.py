@@ -1,8 +1,7 @@
-"""Tests for dynamic category resolution with on-disk cache and fallback."""
+"""Tests for category resolution: bundled snapshot, live per-category refresh, fallback."""
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import time
@@ -13,22 +12,32 @@ import responses
 from responses import matchers
 
 from marktplaats_2dehands_mcp import categories, category_fetcher
+from marktplaats_2dehands_mcp.sites import SITES
 
+# Captured before the conftest autouse fixture swaps them out.
+_REAL_GET_OPTIONS = category_fetcher._get_options
+_REAL_LOAD_SNAPSHOT = category_fetcher._load_snapshot
 
-SAMPLE_API_PAYLOAD = {
-    "searchCategoryOptions": [
-        {"fullName": "Antiek en Kunst", "id": 1, "key": "antiek-en-kunst"},
-        {"fullName": "Computers en Software", "id": 322, "key": "computers-en-software"},
-        # A subcategory that should be skipped (has parentId).
-        {
-            "fullName": "Laptops",
-            "id": 339,
-            "key": "laptops",
-            "parentId": 322,
-            "parentKey": "computers-en-software",
-        },
+URL = "https://www.marktplaats.nl/lrp/api/search"
+
+SNAPSHOT = {
+    "l1": {"computers en software": 322, "auto-onderdelen": 2600},
+    "entries": [
+        {"full": "processors", "short": "processors", "id": 343, "parent": 322},
+        {"full": "windows laptops", "short": "windows laptops", "id": 339, "parent": 322},
+        {"full": "scanners", "short": "scanners", "id": 10, "parent": 322},
+        {"full": "scanners", "short": "scanners", "id": 20, "parent": 2600},
+        {"full": "auto-onderdelen | remmen", "short": "remmen", "id": 2601, "parent": 2600},
     ],
+    "generated": "2026-12-27",
 }
+
+
+@pytest.fixture(autouse=True)
+def _real_network_layer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo the conftest network stub: these tests mock HTTP with `responses`."""
+    monkeypatch.setattr(category_fetcher, "_get_options", _REAL_GET_OPTIONS)
+    monkeypatch.setattr(category_fetcher, "_load_snapshot", lambda site: SNAPSHOT)
 
 
 @pytest.fixture
@@ -36,312 +45,350 @@ def cache_dir(tmp_path: Path) -> Path:
     return tmp_path / "cache"
 
 
-def _add_search_response(mocked_responses, site: str = "marktplaats", **kwargs):
-    host = "www.marktplaats.nl" if site == "marktplaats" else "www.2dehands.be"
-    mocked_responses.add(
-        responses.GET,
-        f"https://{host}/lrp/api/search",
-        **kwargs,
+def _options(parent: int, *children: tuple[int, str, str]) -> dict:
+    opts = [{"fullName": "Parent", "id": parent}]
+    for cat_id, full, short in children:
+        opts.append({"fullName": full, "name": short, "id": cat_id, "parentId": parent})
+    return {"searchCategoryOptions": opts}
+
+
+def _add(mocked, parent: int | None = None, **kwargs):
+    match = []
+    if parent is not None:
+        match = [matchers.query_param_matcher({"l1CategoryId": str(parent)}, strict_match=False)]
+    mocked.add(responses.GET, URL, match=match, **kwargs)
+
+
+def _write_parent_cache(cache_dir: Path, parent: int, entries, age: float = 0) -> Path:
+    path = category_fetcher._parent_cache_path("marktplaats", parent, cache_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries), encoding="utf-8")
+    if age:
+        t = time.time() - age
+        os.utime(path, (t, t))
+    return path
+
+
+# --- shipped snapshot ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("site", list(SITES))
+class TestShippedSnapshot:
+    @pytest.fixture(autouse=True)
+    def _real_snapshot(self, monkeypatch: pytest.MonkeyPatch):
+        _REAL_LOAD_SNAPSHOT.cache_clear()
+        monkeypatch.setattr(category_fetcher, "_load_snapshot", _REAL_LOAD_SNAPSHOT)
+
+    def test_parses_and_is_plausible(self, site: str):
+        snap = category_fetcher._load_snapshot(site)
+        assert snap is not None
+        assert len(snap["l1"]) >= 30
+        assert len(snap["entries"]) >= 1500
+        assert snap["generated"]
+
+    def test_every_entry_has_a_known_parent(self, site: str):
+        snap = category_fetcher._load_snapshot(site)
+        parents = set(snap["l1"].values())
+        assert all(e["parent"] in parents for e in snap["entries"])
+
+    def test_curated_aliases_exist_in_snapshot(self, site: str):
+        """Catches the curated list going stale again (issue #18)."""
+        snap = category_fetcher._load_snapshot(site)
+        live = {(e["id"], e["parent"]) for e in snap["entries"]}
+        for name, info in categories.L2_CATEGORIES.items():
+            assert (info["id"], info["parent"]) in live, name
+
+
+class TestLoadSnapshot:
+    def test_missing_file(self):
+        assert category_fetcher._read_snapshot_text("no-such-site") is None
+
+    def test_missing_text_gives_none(self, monkeypatch):
+        _REAL_LOAD_SNAPSHOT.cache_clear()
+        monkeypatch.setattr(category_fetcher, "_read_snapshot_text", lambda site: None)
+        assert _REAL_LOAD_SNAPSHOT("x") is None
+        _REAL_LOAD_SNAPSHOT.cache_clear()
+
+    def test_invalid_json_gives_none(self, monkeypatch):
+        _REAL_LOAD_SNAPSHOT.cache_clear()
+        monkeypatch.setattr(category_fetcher, "_read_snapshot_text", lambda site: "not json")
+        assert _REAL_LOAD_SNAPSHOT("y") is None
+        _REAL_LOAD_SNAPSHOT.cache_clear()
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            [],
+            {"l1": [], "entries": [[1, 2, "a", None]]},
+            {"l1": {"a": 1}, "entries": []},
+            {"l1": {"a": "1"}, "entries": [[1, 1, "a", None]]},
+            {"l1": {"a": 1}, "entries": [[1, 1, "a"]]},
+            {"l1": {"a": 1}, "entries": [["1", 1, "a", None]]},
+            {"l1": {"a": 1}, "entries": [[1, 1, "a", 5]]},
+        ],
     )
+    def test_rejects_malformed(self, data):
+        assert category_fetcher._parse_snapshot(data) is None
+
+    def test_payload_round_trip(self):
+        payload = category_fetcher.snapshot_payload(
+            "marktplaats", SNAPSHOT["l1"], SNAPSHOT["entries"], "2026-12-27"
+        )
+        assert payload["entries"][0] == [10, 322, "scanners", "scanners"]  # sorted by id
+        parsed = category_fetcher._parse_snapshot(json.loads(json.dumps(payload)))
+        assert parsed["generated"] == "2026-12-27"
+        assert sorted(e["id"] for e in parsed["entries"]) == [10, 20, 339, 343, 2601]
+
+    def test_without_snapshot_falls_back_to_curated(self, monkeypatch):
+        monkeypatch.setattr(category_fetcher, "_load_snapshot", lambda site: None)
+        assert category_fetcher.get_main_categories("marktplaats") == dict(categories.L1_CATEGORIES)
+        assert category_fetcher.lookup_subcategory("marktplaats", "bmw") == {"id": 96, "parent": 91}
 
 
-class TestCachePath:
-    def test_per_site(self, cache_dir: Path):
-        assert category_fetcher._cache_path("marktplaats", cache_dir).name == "categories-v2-marktplaats.json"
-        assert category_fetcher._cache_path("2dehands", cache_dir).name == "categories-v2-2dehands.json"
+# --- lookups -------------------------------------------------------------------
 
 
 class TestGetCategories:
-    def test_cache_hit_skips_http(self, cache_dir: Path):
-        path = cache_dir / "categories-v2-marktplaats.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"l1": {"foo": 1}, "l2": {}}
-        path.write_text(json.dumps(payload), encoding="utf-8")
+    def test_main_categories_come_from_snapshot(self):
+        assert category_fetcher.get_main_categories("marktplaats") == SNAPSHOT["l1"]
 
-        with responses.RequestsMock():
-            result = category_fetcher.get_categories(
-                "marktplaats", cache_dir=cache_dir
-            )
-        assert result == payload
+    def test_tree_from_snapshot(self, cache_dir: Path):
+        tree = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
+        assert tree["l2"]["processors"] == {"id": 343, "parent": 322}
+        assert tree["l2"]["remmen"] == {"id": 2601, "parent": 2600}  # unique short name
+        assert tree["l2"]["laptops"] == {"id": 339, "parent": 322}  # curated alias
+        assert "scanners" not in tree["l2"]
+        assert tree["ambiguous"]["scanners"] == [
+            "scanners (auto-onderdelen)",
+            "scanners (computers en software)",
+        ]
 
-    def test_cache_miss_fetches_and_persists(
-        self, cache_dir: Path, mocked_responses
-    ):
-        _add_search_response(mocked_responses, json=SAMPLE_API_PAYLOAD)
+    def test_fresh_live_cache_replaces_that_parent(self, cache_dir: Path):
+        _write_parent_cache(cache_dir, 322, [{"full": "gpu's", "short": None, "id": 9, "parent": 322}])
+        tree = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
+        assert tree["l2"]["gpu's"] == {"id": 9, "parent": 322}
+        assert "processors" not in tree["l2"]
+        assert tree["l2"]["remmen"] == {"id": 2601, "parent": 2600}
 
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"]["antiek en kunst"] == 1
-        assert result["l1"]["computers en software"] == 322
-        # Subcategory must not appear in L1.
-        assert "laptops" not in result["l1"]
-        # L2 falls back to the curated map.
-        assert result["l2"]["laptops"] == {"id": 339, "parent": 322}
-
-        cached_path = cache_dir / "categories-v2-marktplaats.json"
-        assert cached_path.exists()
-        on_disk = json.loads(cached_path.read_text(encoding="utf-8"))
-        assert on_disk["l1"]["antiek en kunst"] == 1
-
-    def test_cache_stale_refetches(self, cache_dir: Path, mocked_responses):
-        path = cache_dir / "categories-v2-marktplaats.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"l1": {"old": 999}, "l2": {}}), encoding="utf-8")
-        old = time.time() - 30 * 86400
-        os.utime(path, (old, old))
-
-        _add_search_response(mocked_responses, json=SAMPLE_API_PAYLOAD)
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert "old" not in result["l1"]
-        assert result["l1"]["antiek en kunst"] == 1
-
-    def test_http_failure_falls_back(self, cache_dir: Path, mocked_responses):
-        _add_search_response(mocked_responses, status=500)
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"] == dict(categories.L1_CATEGORIES)
-        assert not (cache_dir / "categories-v2-marktplaats.json").exists()
-
-    def test_malformed_json_falls_back(self, cache_dir: Path, mocked_responses):
-        _add_search_response(
-            mocked_responses,
-            body="not json",
-            status=200,
-            content_type="application/json",
-        )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"] == dict(categories.L1_CATEGORIES)
-
-    def test_pure_value_error_falls_back(self, monkeypatch, cache_dir: Path):
-        class FakeResponse:
-            def raise_for_status(self):
-                pass
-
-            def json(self):
-                raise ValueError("boom")
-
-        monkeypatch.setattr(
-            "marktplaats_2dehands_mcp.category_fetcher.requests.get",
-            lambda *a, **kw: FakeResponse(),
-        )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"] == dict(categories.L1_CATEGORIES)
-
-    def test_missing_options_falls_back(self, cache_dir: Path, mocked_responses):
-        _add_search_response(mocked_responses, json={"searchCategoryOptions": []})
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"] == dict(categories.L1_CATEGORIES)
-
-    def test_options_not_a_list_falls_back(
-        self, cache_dir: Path, mocked_responses
-    ):
-        _add_search_response(
-            mocked_responses, json={"searchCategoryOptions": "broken"}
-        )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"] == dict(categories.L1_CATEGORIES)
-
-    def test_options_with_only_subcategories_falls_back(
-        self, cache_dir: Path, mocked_responses
-    ):
-        # Every entry has parentId — yields no L1, falls back.
-        _add_search_response(
-            mocked_responses,
-            json={
-                "searchCategoryOptions": [
-                    {
-                        "fullName": "Laptops",
-                        "id": 339,
-                        "parentId": 322,
-                    }
-                ]
-            },
-        )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"] == dict(categories.L1_CATEGORIES)
-
-    def test_skips_non_dict_and_malformed_entries(
-        self, cache_dir: Path, mocked_responses
-    ):
-        _add_search_response(
-            mocked_responses,
-            json={
-                "searchCategoryOptions": [
-                    "not a dict",
-                    {"fullName": None, "id": 5},
-                    {"fullName": "Boeken", "id": "201"},  # id not int
-                    {"fullName": "Boeken", "id": 201},
-                ]
-            },
-        )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"] == {"boeken": 201}
-
-    def test_corrupt_cache_refetches(self, cache_dir: Path, mocked_responses):
-        path = cache_dir / "categories-v2-marktplaats.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("not json", encoding="utf-8")
-
-        _add_search_response(mocked_responses, json=SAMPLE_API_PAYLOAD)
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"]["antiek en kunst"] == 1
-
-    def test_unwritable_cache_does_not_crash(
-        self, cache_dir: Path, mocked_responses, monkeypatch
-    ):
-        _add_search_response(mocked_responses, json=SAMPLE_API_PAYLOAD)
-
-        def fail_mkdir(self, *args, **kwargs):
-            raise OSError("read-only fs")
-
-        monkeypatch.setattr(Path, "mkdir", fail_mkdir)
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l1"]["antiek en kunst"] == 1
-
-
-class TestEnvDirOverride:
-    def test_env_var_changes_default_cache_dir(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ):
-        monkeypatch.setenv("MARKTPLAATS_2DEHANDS_CACHE_DIR", str(tmp_path))
-        reloaded = importlib.reload(category_fetcher)
-        assert reloaded.DEFAULT_CACHE_DIR == tmp_path
-        monkeypatch.delenv("MARKTPLAATS_2DEHANDS_CACHE_DIR", raising=False)
-        importlib.reload(category_fetcher)
-
-
-L1_ONLY_PAYLOAD = {
-    "searchCategoryOptions": [
-        {"fullName": "Computers en Software", "id": 322},
-        {"fullName": "Auto-onderdelen", "id": 2600},
-    ],
-}
-
-
-def _l2_payload(parent: int, *entries: tuple[int, str, str]) -> dict:
-    options = [{"fullName": "parent", "id": parent}]
-    for cat_id, full_name, name in entries:
-        options.append(
-            {"fullName": full_name, "name": name, "id": cat_id, "parentId": parent}
-        )
-    return {"searchCategoryOptions": options}
-
-
-def _register_tree(mocked_responses, l2_by_parent: dict[int, dict | int]):
-    """Register the L1 call plus one L2 call per parent (dict = JSON, int = status)."""
-    url = "https://www.marktplaats.nl/lrp/api/search"
-    for parent, body in l2_by_parent.items():
-        kwargs = {"json": body} if isinstance(body, dict) else {"status": body}
-        mocked_responses.add(
-            responses.GET,
-            url,
-            match=[matchers.query_param_matcher({"l1CategoryId": str(parent)}, strict_match=False)],
-            **kwargs,
-        )
-    mocked_responses.add(
-        responses.GET,
-        url,
-        match=[matchers.query_param_matcher({"query": "*"}, strict_match=False)],
-        json=L1_ONLY_PAYLOAD,
+    @pytest.mark.parametrize(
+        "content",
+        ["not json", "[]", "{}", '[{"full": "x"}]', '[{"full": "x", "short": null, "id": "1", "parent": 322}]'],
     )
+    def test_malformed_live_cache_is_ignored(self, cache_dir: Path, content: str):
+        path = category_fetcher._parent_cache_path("marktplaats", 322, cache_dir)
+        path.parent.mkdir(parents=True)
+        path.write_text(content)
+        tree = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
+        assert tree["l2"]["processors"] == {"id": 343, "parent": 322}
 
-
-class TestDynamicL2:
-    def test_fetches_l2_tree_per_l1(self, cache_dir: Path, mocked_responses):
-        _register_tree(
-            mocked_responses,
-            {
-                322: _l2_payload(322, (343, "Processors", "Processors")),
-                2600: _l2_payload(2600, (2601, "Auto-onderdelen | Remmen", "Remmen")),
-            },
+    def test_expired_live_cache_is_ignored(self, cache_dir: Path):
+        _write_parent_cache(
+            cache_dir,
+            322,
+            [{"full": "gpu's", "short": None, "id": 9, "parent": 322}],
+            age=category_fetcher.CATEGORY_CACHE_TTL_SECONDS + 60,
         )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l2"]["processors"] == {"id": 343, "parent": 322}
-        assert result["l2"]["auto-onderdelen | remmen"] == {"id": 2601, "parent": 2600}
+        tree = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
+        assert "gpu's" not in tree["l2"]
 
-    def test_unique_short_name_is_alias(self, cache_dir: Path, mocked_responses):
-        _register_tree(
-            mocked_responses,
-            {
-                322: _l2_payload(322),
-                2600: _l2_payload(2600, (2601, "Auto-onderdelen | Remmen", "Remmen")),
-            },
+    def test_unknown_parent_name_is_qualified_by_id(self):
+        l2, _ = category_fetcher._build_l2(
+            [{"full": "x", "short": None, "id": 1, "parent": 77}], {}
         )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l2"]["remmen"] == {"id": 2601, "parent": 2600}
+        assert l2["x (77)"] == {"id": 1, "parent": 77}
 
-    def test_duplicate_names_get_parent_suffix(self, cache_dir: Path, mocked_responses):
-        _register_tree(
-            mocked_responses,
-            {
-                322: _l2_payload(322, (10, "Scanners", "Scanners")),
-                2600: _l2_payload(2600, (20, "Scanners", "Scanners")),
-            },
+
+class TestLookupSubcategory:
+    def test_by_name_and_case(self, cache_dir: Path):
+        assert category_fetcher.lookup_subcategory("marktplaats", " Processors ", cache_dir=cache_dir) == {
+            "id": 343,
+            "parent": 322,
+        }
+
+    def test_by_numeric_id(self, cache_dir: Path):
+        assert category_fetcher.lookup_subcategory("marktplaats", "2601", cache_dir=cache_dir) == {
+            "id": 2601,
+            "parent": 2600,
+        }
+
+    def test_qualified_name(self, cache_dir: Path):
+        info = category_fetcher.lookup_subcategory(
+            "marktplaats", "Scanners (Auto-onderdelen)", cache_dir=cache_dir
         )
-        l2 = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)["l2"]
-        assert "scanners" not in l2
-        assert l2["scanners (computers en software)"] == {"id": 10, "parent": 322}
-        assert l2["scanners (auto-onderdelen)"] == {"id": 20, "parent": 2600}
+        assert info == {"id": 20, "parent": 2600}
 
-    def test_curated_aliases_are_kept(self, cache_dir: Path, mocked_responses):
-        _register_tree(mocked_responses, {322: _l2_payload(322), 2600: _l2_payload(2600)})
-        l2 = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)["l2"]
-        assert l2["laptops"] == {"id": 339, "parent": 322}
+    def test_ambiguous_name_lists_options(self, cache_dir: Path):
+        with pytest.raises(category_fetcher.UnknownSubcategoryError, match=r"ambiguous.*auto-onderdelen"):
+            category_fetcher.lookup_subcategory("marktplaats", "scanners", cache_dir=cache_dir)
 
-    def test_live_name_wins_over_curated_alias(self, cache_dir: Path, mocked_responses):
-        _register_tree(
-            mocked_responses,
-            {322: _l2_payload(322, (999, "Laptops", "Laptops")), 2600: _l2_payload(2600)},
+    @pytest.mark.parametrize("name", ["tablets", "Mobiele telefoons"])
+    def test_removed_legacy_names_explain_alternatives(self, cache_dir: Path, name: str):
+        with pytest.raises(category_fetcher.UnknownSubcategoryError, match="no longer"):
+            category_fetcher.lookup_subcategory("marktplaats", name, cache_dir=cache_dir)
+
+    @pytest.mark.parametrize("value", ["phantom", "1", "²"])
+    def test_unknown(self, cache_dir: Path, value: str):
+        with pytest.raises(category_fetcher.UnknownSubcategoryError, match="Unknown subcategory"):
+            category_fetcher.lookup_subcategory("marktplaats", value, cache_dir=cache_dir)
+
+    def test_live_name_beats_curated_alias(self, cache_dir: Path):
+        _write_parent_cache(cache_dir, 322, [{"full": "laptops", "short": None, "id": 999, "parent": 322}])
+        info = category_fetcher.lookup_subcategory("marktplaats", "laptops", cache_dir=cache_dir)
+        assert info == {"id": 999, "parent": 322}
+
+    def test_makes_no_http_calls(self, cache_dir: Path):
+        with responses.RequestsMock():  # any request would raise
+            category_fetcher.lookup_subcategory("marktplaats", "processors", cache_dir=cache_dir)
+
+
+class TestGetSubcategories:
+    def test_live_refresh_is_cached(self, cache_dir: Path, mocked_responses):
+        _add(mocked_responses, 322, json=_options(322, (343, "Processors", "Processors"), (339, "Windows Laptops", "Windows Laptops")))
+        rows = category_fetcher.get_subcategories(
+            "marktplaats", 322, parent_name="computers en software", cache_dir=cache_dir
         )
-        l2 = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)["l2"]
-        assert l2["laptops"] == {"id": 999, "parent": 322}
+        assert {"name": "processors", "id": 343, "aliases": ["processors (computers en software)"]} in rows
+        assert {
+            "name": "windows laptops",
+            "id": 339,
+            "aliases": ["laptops", "windows laptops (computers en software)"],
+        } in rows
+        category_fetcher.get_subcategories("marktplaats", 322, cache_dir=cache_dir)
+        assert len(mocked_responses.calls) == 1
 
-    def test_ignores_entries_of_other_parents_and_malformed(
-        self, cache_dir: Path, mocked_responses
-    ):
-        payload = _l2_payload(322, (343, "Processors", "Processors"))
+    def test_live_refresh_feeds_lookups(self, cache_dir: Path, mocked_responses):
+        _add(mocked_responses, 322, json=_options(322, (9, "GPU's", "GPU's")))
+        category_fetcher.get_subcategories("marktplaats", 322, cache_dir=cache_dir)
+        assert category_fetcher.lookup_subcategory("marktplaats", "gpu's", cache_dir=cache_dir) == {
+            "id": 9,
+            "parent": 322,
+        }
+
+    def test_failure_falls_back_to_snapshot_and_is_not_cached(self, cache_dir: Path, mocked_responses):
+        _add(mocked_responses, 322, status=403)
+        rows = category_fetcher.get_subcategories("marktplaats", 322, cache_dir=cache_dir)
+        assert [r["id"] for r in rows] == [343, 10, 339]
+        assert not category_fetcher._parent_cache_path("marktplaats", 322, cache_dir).exists()
+
+    def test_without_parent_name_no_qualified_aliases(self, cache_dir: Path, mocked_responses):
+        _add(mocked_responses, 2600, status=500)
+        rows = category_fetcher.get_subcategories("marktplaats", 2600, cache_dir=cache_dir)
+        assert rows == [
+            {"name": "auto-onderdelen | remmen", "id": 2601, "aliases": []},
+            {"name": "scanners", "id": 20, "aliases": []},
+        ]
+
+
+# --- remote parsing --------------------------------------------------------------
+
+
+class TestFetch:
+    def test_main_categories_skip_children_and_malformed(self, mocked_responses):
+        _add(mocked_responses, json={"searchCategoryOptions": [
+            "x", {"fullName": None, "id": 1}, {"fullName": "Boeken", "id": "201"},
+            {"fullName": "Laptops", "id": 339, "parentId": 322}, {"fullName": "Boeken", "id": 201},
+        ]})
+        assert category_fetcher.fetch_main_categories("marktplaats") == {"boeken": 201}
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"status": 500},
+            {"body": "not json", "content_type": "application/json"},
+            {"body": "null", "content_type": "application/json"},
+            {"json": {"searchCategoryOptions": "broken"}},
+            {"json": {"searchCategoryOptions": []}},
+            {"json": {"searchCategoryOptions": [{"fullName": "Laptops", "id": 339, "parentId": 322}]}},
+        ],
+    )
+    def test_main_categories_failures(self, mocked_responses, kwargs):
+        _add(mocked_responses, **kwargs)
+        assert category_fetcher.fetch_main_categories("marktplaats") is None
+
+    def test_subcategories_filter_and_parse(self, mocked_responses):
+        payload = _options(322, (343, "Processors", "Processors"))
         payload["searchCategoryOptions"] += [
             {"fullName": "Elsewhere", "id": 5, "parentId": 2600},
             {"fullName": None, "id": 6, "parentId": 322},
             {"fullName": "Bad id", "id": "7", "parentId": 322},
+            {"fullName": "No short", "id": 8, "parentId": 322},
             "not a dict",
         ]
-        _register_tree(mocked_responses, {322: payload, 2600: {"searchCategoryOptions": "x"}})
-        l2 = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)["l2"]
-        assert l2["processors"] == {"id": 343, "parent": 322}
-        assert "elsewhere" not in l2
-        assert "bad id" not in l2
+        _add(mocked_responses, 322, json=payload)
+        assert category_fetcher.fetch_subcategories("marktplaats", 322) == [
+            {"full": "processors", "short": "processors", "id": 343, "parent": 322},
+            {"full": "no short", "short": None, "id": 8, "parent": 322},
+        ]
 
-    def test_complete_tree_is_cached(self, cache_dir: Path, mocked_responses):
-        _register_tree(mocked_responses, {322: _l2_payload(322), 2600: _l2_payload(2600)})
-        category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert (cache_dir / "categories-v2-marktplaats.json").exists()
-
-    def test_partial_failure_is_returned_but_not_cached(
-        self, cache_dir: Path, mocked_responses
-    ):
-        _register_tree(
-            mocked_responses,
-            {322: _l2_payload(322, (343, "Processors", "Processors")), 2600: 500},
-        )
-        result = category_fetcher.get_categories("marktplaats", cache_dir=cache_dir)
-        assert result["l2"]["processors"] == {"id": 343, "parent": 322}
-        assert not (cache_dir / "categories-v2-marktplaats.json").exists()
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"status": 403}, {"body": "[]", "content_type": "application/json"}, {"json": _options(322)}],
+    )
+    def test_subcategories_failures(self, mocked_responses, kwargs):
+        _add(mocked_responses, 322, **kwargs)
+        assert category_fetcher.fetch_subcategories("marktplaats", 322) is None
 
 
-class TestResolveSubcategory:
-    CATS = {"l1": {}, "l2": {"processors": {"id": 343, "parent": 322}}}
+class TestCrawlSnapshot:
+    def test_sequential_with_pause(self, mocked_responses):
+        _add(mocked_responses, 322, json=_options(322, (343, "Processors", "Processors")))
+        _add(mocked_responses, 2600, json=_options(2600, (2601, "Remmen", "Remmen")))
+        _add(mocked_responses, json={"searchCategoryOptions": [
+            {"fullName": "Computers en Software", "id": 322}, {"fullName": "Auto-onderdelen", "id": 2600},
+        ]})
+        sleeps: list[float] = []
+        l1, entries = category_fetcher.crawl_snapshot("marktplaats", delay_seconds=1.5, sleep=sleeps.append)
+        assert l1 == {"computers en software": 322, "auto-onderdelen": 2600}
+        assert [e["id"] for e in entries] == [343, 2601]
+        assert sleeps == [1.5, 1.5]
 
-    def test_by_name_case_insensitive(self):
-        assert category_fetcher.resolve_subcategory(self.CATS, " Processors ") == {
-            "id": 343,
-            "parent": 322,
-        }
+    def test_main_failure_raises(self, mocked_responses):
+        _add(mocked_responses, status=403)
+        with pytest.raises(RuntimeError, match="main categories"):
+            category_fetcher.crawl_snapshot("marktplaats", sleep=lambda s: None)
 
-    def test_by_numeric_id(self):
-        assert category_fetcher.resolve_subcategory(self.CATS, "343") == {
-            "id": 343,
-            "parent": 322,
-        }
+    def test_any_subcategory_failure_raises(self, mocked_responses):
+        _add(mocked_responses, 322, status=403)
+        _add(mocked_responses, json={"searchCategoryOptions": [{"fullName": "Computers en Software", "id": 322}]})
+        with pytest.raises(RuntimeError, match="computers en software"):
+            category_fetcher.crawl_snapshot("marktplaats", sleep=lambda s: None)
 
-    def test_unknown(self):
-        assert category_fetcher.resolve_subcategory(self.CATS, "phantom") is None
-        assert category_fetcher.resolve_subcategory(self.CATS, "1") is None
+
+# --- cache plumbing --------------------------------------------------------------
+
+
+class TestCachePlumbing:
+    def test_env_var_changes_default_cache_dir(self, monkeypatch, tmp_path: Path):
+        # No importlib.reload: that would mint new exception classes that
+        # modules which already imported the old ones no longer catch.
+        monkeypatch.setenv("MARKTPLAATS_2DEHANDS_CACHE_DIR", str(tmp_path))
+        assert category_fetcher._default_cache_dir() == tmp_path
+
+    def test_default_without_env_var(self, monkeypatch):
+        monkeypatch.delenv("MARKTPLAATS_2DEHANDS_CACHE_DIR", raising=False)
+        assert category_fetcher._default_cache_dir() == Path.home() / ".cache" / "marktplaats-2dehands-mcp"
+
+    def test_default_dir_is_resolved_at_call_time(self, monkeypatch, tmp_path: Path):
+        monkeypatch.setattr(category_fetcher, "DEFAULT_CACHE_DIR", tmp_path)
+        assert category_fetcher._parent_cache_path("marktplaats", 1, None).parent == tmp_path
+
+    def test_write_leaves_no_temp_files(self, cache_dir: Path):
+        path = cache_dir / "x.json"
+        category_fetcher._write_cache(path, [1])
+        assert [p.name for p in cache_dir.iterdir()] == ["x.json"]
+
+    def test_failed_publish_removes_temp_file(self, cache_dir: Path, monkeypatch):
+        def boom(*a, **kw):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(category_fetcher.os, "replace", boom)
+        category_fetcher._write_cache(cache_dir / "x.json", [1])
+        assert list(cache_dir.iterdir()) == []
+
+    def test_unwritable_dir_does_not_crash(self, cache_dir: Path, monkeypatch):
+        def fail_mkdir(self, *args, **kwargs):
+            raise OSError("read-only fs")
+
+        monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+        category_fetcher._write_cache(cache_dir / "x.json", [1])
+        assert not cache_dir.exists()

@@ -1,5 +1,6 @@
 """MCP server exposing tools for marktplaats.nl and 2dehands.be."""
 
+from string import capwords
 from typing import Any
 
 import requests
@@ -17,7 +18,13 @@ from .account import (
     list_native_saved_searches as _list_native_saved_searches,
 )
 from .api import REQUEST_HEADERS, REQUEST_TIMEOUT, SearchError, build_search_params, search
-from .category_fetcher import get_categories, resolve_subcategory
+from .category_fetcher import (
+    UnknownSubcategoryError,
+    get_main_categories,
+    get_subcategories,
+    lookup_subcategory,
+)
+from .categories import L2_CATEGORIES
 from .formatting import format_listing
 from .listing import fetch_listing_details
 from .sites import SITES, listing_url, seller_url
@@ -191,35 +198,45 @@ def list_categories(site: str = "marktplaats", category: str | None = None) -> d
 
     Args:
         site: "marktplaats" (NL, default) or "2dehands" (BE).
-        category: Main category name. When given, returns its subcategories
-            (there are ~2000 in total, so they are listed per main category).
+        category: Main category name. When given, returns all its live
+            subcategories (there are ~2000 in total, so they are listed per
+            main category).
 
     Same IDs work on both marktplaats.nl and 2dehands.be.
     """
     if site not in SITES:
         return {"error": f"Unknown site: {site!r}. Use 'marktplaats' or '2dehands'."}
-    cats = get_categories(site)
+    l1 = get_main_categories(site)
     if category is None:
         return {
             "main_categories": [
-                {"name": name.title(), "id": id_} for name, id_ in sorted(cats["l1"].items())
+                {"name": capwords(name), "id": id_} for name, id_ in sorted(l1.items())
+            ],
+            "subcategories": [
+                {"name": capwords(name), "id": info["id"], "parent_id": info["parent"]}
+                for name, info in sorted(L2_CATEGORIES.items())
             ],
             "note": (
-                "Use category names (not IDs) in search_listings. Call list_categories "
-                "with category=<name> to see its subcategories."
+                "Use category names (not IDs) in search_listings. The subcategories "
+                "above are common shortcuts; call list_categories with "
+                "category=<name> to see all subcategories of a main category."
             ),
         }
 
     cat = category.strip().lower()
-    if cat not in cats["l1"]:
+    if cat not in l1:
         return {"error": f"Unknown category: {category}"}
-    parent = cats["l1"][cat]
+    parent = l1[cat]
     return {
-        "category": {"name": cat.title(), "id": parent},
+        "category": {"name": capwords(cat), "id": parent},
         "subcategories": [
-            {"name": name.title(), "id": info["id"], "parent_id": parent}
-            for name, info in sorted(cats["l2"].items())
-            if info["parent"] == parent
+            {
+                "name": capwords(row["name"]),
+                "id": row["id"],
+                "parent_id": parent,
+                "aliases": row["aliases"],
+            }
+            for row in get_subcategories(site, parent, parent_name=cat)
         ],
         "note": "Pass a subcategory name or its numeric id as `subcategory` in search_listings.",
     }
@@ -238,11 +255,11 @@ def get_category_filters(
         return {"error": "Provide a category or subcategory."}
 
     params: dict[str, Any] = {"limit": "1", "query": ""}
-    cats = get_categories(site)
     if subcategory:
-        sub = resolve_subcategory(cats, subcategory)
-        if sub is None:
-            return {"error": f"Unknown subcategory: {subcategory}"}
+        try:
+            sub = lookup_subcategory(site, subcategory)
+        except UnknownSubcategoryError as e:
+            return {"error": str(e)}
         params["l2CategoryIds"] = str(sub["id"])
         params["l1CategoryId"] = str(sub["parent"])
     else:
@@ -250,9 +267,10 @@ def get_category_filters(
         # category must be truthy.
         assert category is not None
         cat = category.lower()
-        if cat not in cats["l1"]:
+        l1 = get_main_categories(site)
+        if cat not in l1:
             return {"error": f"Unknown category: {category}"}
-        params["l1CategoryId"] = str(cats["l1"][cat])
+        params["l1CategoryId"] = str(l1[cat])
 
     try:
         data = search(site, params)
