@@ -120,9 +120,13 @@ def test_bundled_snapshot_matches_live_tree(site: str):
     from marktplaats_2dehands_mcp import category_fetcher as cf
 
     snapshot = cf._load_snapshot(site)
+    assert cf.fetch_main_categories(site) == snapshot["l1"]
     live = cf.fetch_subcategories(site, 322)
     assert live is not None, "live subcategories unavailable"
-    assert {e["id"] for e in live} == {e["id"] for e in snapshot["entries"] if e["parent"] == 322}
+    # Names matter too: snapshot-only lookup resolves by name.
+    assert {(e["id"], e["full"]) for e in live} == {
+        (e["id"], e["full"]) for e in snapshot["entries"] if e["parent"] == 322
+    }
 
 
 @pytest.mark.parametrize("site", ["marktplaats", "2dehands"])
